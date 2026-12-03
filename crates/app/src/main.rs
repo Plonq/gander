@@ -175,6 +175,16 @@ fn sidebar_width(width: f32, window_width: f32) -> f32 {
     width.clamp(MIN_SIDEBAR_WIDTH.min(max), max)
 }
 
+/// Right-edge pending-review summary panel width: capped like the sidebar,
+/// but never resizable — it is a list, not a navigable tree.
+const PENDING_PANEL_WIDTH: f32 = 360.;
+
+fn pending_panel_width(window_width: f32, sidebar_w: f32) -> f32 {
+    (window_width - sidebar_w - MIN_MAIN_PANE_WIDTH)
+        .min(PENDING_PANEL_WIDTH)
+        .max(0.)
+}
+
 /// How often the queue refreshes itself while the window is frontmost.
 ///
 /// GitHub's search costs a couple of GraphQL points, so a poll every few
@@ -5615,14 +5625,13 @@ impl ReviewApp {
         };
         let pending = ui.state.pending.is_some() || projection.has_pending();
         let write_blocked = self.comment_write_blocked(id);
-        // A fallback editor for an outdated/unanchorable draft lives here.
-        // Keep it visible until it is submitted or cancelled, even if the
-        // user had not expanded the tray before opening that editor.
-        let editing_in_tray = self.composer().is_some_and(|composer| {
+        // A fallback editor for an outdated/unanchorable draft lives in the
+        // pending panel. Keep it visible until it is submitted or cancelled,
+        // even if the user had not expanded the panel before opening it.
+        let editing_in_panel = self.composer().is_some_and(|composer| {
             composer.item_id == id
                 && matches!(composer.placement, ComposerPlacement::PendingTray(_))
         });
-        let expanded = ui.comments_expanded || editing_in_tray;
         let label = if pending {
             format!(
                 "Pending review · {} comment{}{}",
@@ -5672,14 +5681,14 @@ impl ReviewApp {
                         row.child(
                             Button::new("pending-comments-toggle")
                                 .debug_selector(|| "pending-comments-toggle".into())
-                                .label(if expanded {
+                                .label(if ui.comments_expanded {
                                     "Hide comments"
                                 } else {
                                     "Show comments"
                                 })
                                 .ghost()
                                 .small()
-                                .disabled(editing_in_tray)
+                                .disabled(editing_in_panel)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(ui) = this.sessions.get_mut(&id) {
                                         ui.comments_expanded = !ui.comments_expanded;
@@ -5728,121 +5737,6 @@ impl ReviewApp {
             );
         if let Some(error) = &ui.error {
             tray = tray.child(div().text_color(theme::red(cx)).child(error.clone()));
-        }
-        if pending && expanded {
-            let mut comments = div()
-                .id("pending-comments")
-                .debug_selector(|| "pending-comments".into())
-                .max_h(px(160.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_1();
-            for entry in projection.pending_entries() {
-                let (comment_id, path, line, start_line, side) = match entry {
-                    comments::Comment::Pending(comment) => (
-                        Some(comment.id),
-                        &comment.path,
-                        comment.line,
-                        comment.start_line,
-                        comment.side,
-                    ),
-                    comments::Comment::Posting(post) => {
-                        let anchor = post.anchor.as_ref().expect("pending inline anchor");
-                        (
-                            None,
-                            &anchor.path,
-                            Some(anchor.line),
-                            anchor.start_line,
-                            anchor.side,
-                        )
-                    }
-                    _ => unreachable!("pending entries only"),
-                };
-                let key = projection.key(entry, true);
-                if self.composer().is_some_and(|composer| {
-                    composer.item_id == id
-                        && comment_id.is_some_and(|id| {
-                            composer.placement == ComposerPlacement::PendingTray(id)
-                        })
-                }) {
-                    comments = comments.child(self.render_composer_card(cx));
-                    continue;
-                }
-                let location = match line {
-                    Some(line) => format!(
-                        "{path}:{}{line} ({})",
-                        start_line
-                            .map(|start| format!("{start}–"))
-                            .unwrap_or_default(),
-                        side.api_str()
-                    ),
-                    None => format!("{path} (outdated)"),
-                };
-                let status = match entry {
-                    comments::Comment::Posting(post) => format!(" · {}", post.status.label()),
-                    _ => String::new(),
-                };
-                comments = comments.child(
-                    div()
-                        .id(SharedString::from(format!("pending-comment-{id}-{key}")))
-                        .debug_selector(move || format!("pending-comment-{id}-{key}"))
-                        .h_8()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(SharedString::from(format!(
-                                    "{location} · {}{status}",
-                                    projection.body(entry, true)
-                                ))),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("pending-edit-{key}")))
-                                .label("Edit")
-                                .ghost()
-                                .small()
-                                .disabled(
-                                    comment_id.is_none()
-                                        || ui.busy
-                                        || self.composer().is_some()
-                                        || self.review.is_some(),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(comment_id) = comment_id {
-                                        this.edit_pending(comment_id, window, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("pending-delete-{key}")))
-                                .label("Delete")
-                                .ghost()
-                                .small()
-                                .disabled(
-                                    comment_id.is_none()
-                                        || ui.busy
-                                        || self.composer().is_some()
-                                        || self.review.is_some(),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(comment_id) = comment_id {
-                                        this.confirm_delete_comment(
-                                            CommentTarget::Pending(comment_id),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        ),
-                );
-            }
-            tray = tray.child(comments);
         }
         if let ItemState::Ready(data) = &item.state {
             for post in data.posts.failed.iter().chain(
@@ -5935,13 +5829,6 @@ impl ReviewApp {
                 tray = tray.child(recovery);
             }
         }
-        if editing_in_tray
-            && self
-                .composer()
-                .is_some_and(|c| matches!(c.edit_target, Some(CommentTarget::Published(_))))
-        {
-            tray = tray.child(self.render_composer_card(cx));
-        }
         tray = tray.children(self.render_comment_changes(id, cx));
         tray.into_any_element()
     }
@@ -6012,6 +5899,230 @@ impl ReviewApp {
             }
         }
         cx.notify();
+    }
+
+    /// The pending-review comment summary as a right sidebar — the same
+    /// panel shape a "previous review" view would use. One card per draft,
+    /// full bodies (the tray rows clipped multi-line text); a click on the
+    /// location jumps into the diff. The tray keeps the status and controls.
+    fn render_pending_panel(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let empty = || div().into_any_element();
+        if self.show_queue {
+            return empty();
+        }
+        let Some(item) = self.active_item() else {
+            return empty();
+        };
+        if !matches!(item.source, Source::Pr(_)) {
+            return empty();
+        }
+        let Some(ui) = self.sessions.get(&item.id) else {
+            return empty();
+        };
+        // A fallback editor for an outdated/unanchorable draft lives here;
+        // the panel stays up until that editor is submitted or cancelled.
+        let editing_in_panel = self.composer().is_some_and(|composer| {
+            composer.item_id == item.id
+                && matches!(composer.placement, ComposerPlacement::PendingTray(_))
+        });
+        if !(ui.comments_expanded || editing_in_panel) {
+            return empty();
+        }
+        let id = item.id;
+        let no_posts = comments::posting::Posts::default();
+        let projection = match &item.state {
+            ItemState::Ready(data) => data.comment_projection(ui.state.pending.as_ref()),
+            _ => comments::Projection::new(None, ui.state.pending.as_ref(), &no_posts),
+        };
+        let pending = ui.state.pending.is_some() || projection.has_pending();
+        if !(pending || editing_in_panel) {
+            return empty();
+        }
+        let window_width = window.viewport_size().width;
+        let width = pending_panel_width(
+            window_width.into(),
+            sidebar_width(self.sidebar_width, window_width.into()),
+        );
+        let entries = projection.pending_entries();
+        // A published-comment edit with no diff anchor also falls back here.
+        let published_edit = editing_in_panel
+            && self
+                .composer()
+                .is_some_and(|c| matches!(c.edit_target, Some(CommentTarget::Published(_))));
+        let mut comments = div()
+            .id("pending-comments")
+            .debug_selector(|| "pending-comments".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2();
+        if published_edit {
+            comments = comments.child(self.render_composer_card(cx));
+        }
+        if entries.is_empty() && !published_edit {
+            comments = comments.child(
+                div()
+                    .text_color(theme::overlay0(cx))
+                    .text_size(px(12.))
+                    .child("No comments yet — only the review summary"),
+            );
+        }
+        for entry in entries {
+            let (comment_id, path, line, start_line, side) = match entry {
+                comments::Comment::Pending(comment) => (
+                    Some(comment.id),
+                    &comment.path,
+                    comment.line,
+                    comment.start_line,
+                    comment.side,
+                ),
+                comments::Comment::Posting(post) => {
+                    let anchor = post.anchor.as_ref().expect("pending inline anchor");
+                    (
+                        None,
+                        &anchor.path,
+                        Some(anchor.line),
+                        anchor.start_line,
+                        anchor.side,
+                    )
+                }
+                _ => unreachable!("pending entries only"),
+            };
+            let key = projection.key(entry, true);
+            if self.composer().is_some_and(|composer| {
+                composer.item_id == id
+                    && comment_id.is_some_and(|cid| {
+                        composer.placement == ComposerPlacement::PendingTray(cid)
+                    })
+            }) {
+                comments = comments.child(self.render_composer_card(cx));
+                continue;
+            }
+            let location = match line {
+                Some(line) => format!(
+                    "{path}:{}{line} ({})",
+                    start_line
+                        .map(|start| format!("{start}–"))
+                        .unwrap_or_default(),
+                    side.api_str()
+                ),
+                None => format!("{path} (outdated)"),
+            };
+            let status = match entry {
+                comments::Comment::Posting(post) => format!(" · {}", post.status.label()),
+                _ => String::new(),
+            };
+            let jump_path = path.clone();
+            comments = comments.child(
+                div()
+                    .id(SharedString::from(format!("pending-comment-{id}-{key}")))
+                    .debug_selector(move || format!("pending-comment-{id}-{key}"))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::surface0(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pending-jump-{key}")))
+                                    .debug_selector(move || format!("pending-jump-{key}"))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(theme::subtext(cx)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let Some(data) = this.active_data() else {
+                                            return;
+                                        };
+                                        let Some(file_ix) = data
+                                            .diff
+                                            .files
+                                            .iter()
+                                            .position(|file| file.display_path() == jump_path)
+                                        else {
+                                            return;
+                                        };
+                                        this.jump_to_file(file_ix, window, cx);
+                                    }))
+                                    .child(SharedString::from(location)),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("pending-edit-{key}")))
+                                    .label("Edit")
+                                    .ghost()
+                                    .small()
+                                    .disabled(
+                                        comment_id.is_none()
+                                            || ui.busy
+                                            || self.composer().is_some()
+                                            || self.review.is_some(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(comment_id) = comment_id {
+                                            this.edit_pending(comment_id, window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("pending-delete-{key}")))
+                                    .label("Delete")
+                                    .ghost()
+                                    .small()
+                                    .disabled(
+                                        comment_id.is_none()
+                                            || ui.busy
+                                            || self.composer().is_some()
+                                            || self.review.is_some(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(comment_id) = comment_id {
+                                            this.confirm_delete_comment(
+                                                CommentTarget::Pending(comment_id),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(div().text_size(px(12.)).child(SharedString::from(format!(
+                        "{}{status}",
+                        projection.body(entry, true)
+                    )))),
+            );
+        }
+        div()
+            .debug_selector(|| "pending-panel".into())
+            .w(px(width))
+            .flex_shrink_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(theme::mantle(cx))
+            .border_l_1()
+            .border_color(theme::surface0(cx))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .text_color(theme::overlay0(cx))
+                    .child("Pending comments · only you can see these"),
+            )
+            .child(comments)
+            .into_any_element()
     }
 
     /// The minimap column: precomputed, coalesced quad runs plus one
@@ -7996,7 +8107,10 @@ impl Render for ReviewApp {
                             })
                             .track_focus(&self.focus_handle)
                             .child(pane),
-                    ),
+                    )
+                    .when(!self.show_queue, |main| {
+                        main.child(self.render_pending_panel(window, cx))
+                    }),
             )
             .child(self.render_footer(cx))
             .child(self.render_pending_tray(cx))
@@ -19924,6 +20038,92 @@ mod tests {
             assert_eq!(data.comments.as_ref().unwrap().counts["a.rs"], (1, 0));
         });
         assert!(fake.posts().is_empty());
+    }
+
+    #[gpui::test]
+    fn pending_panel_cards_jump_to_their_file_and_ignore_outdated_drafts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = FakePr::with_threads(vec![]);
+        let pending = github::PendingReview {
+            id: 91,
+            node_id: "pending".into(),
+            commit_id: Some("dead10cc".into()),
+            body: String::new(),
+            comments: vec![
+                github::PendingComment {
+                    id: 13,
+                    node_id: "draft".into(),
+                    path: "b.rs".into(),
+                    side: CommentSide::Right,
+                    line: Some(1),
+                    start_line: None,
+                    body: "draft on b.rs".into(),
+                    in_reply_to_id: None,
+                },
+                github::PendingComment {
+                    id: 14,
+                    node_id: "gone".into(),
+                    path: "gone.rs".into(),
+                    side: CommentSide::Left,
+                    line: None,
+                    start_line: None,
+                    body: "outdated draft".into(),
+                    in_reply_to_id: None,
+                },
+            ],
+        };
+        *fake.pending.lock().unwrap() = Some(pending.clone());
+        let (window, app) = queue_window(cx, fake.clone());
+        let mut item = loop_pr_item(vec![]);
+        item.state = ItemState::Ready(file_mode_data(test_util::two_file_diff()));
+        item.pane = ItemPane::Conversation;
+        install_item(&app, item, cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+        cx.update(|cx| {
+            app.update(cx, |this, cx| {
+                let entry = this.sessions.entry(0).or_default();
+                entry.state = ReviewSession {
+                    pending: Some(pending),
+                    verified: true,
+                };
+                entry.comments_expanded = true;
+            })
+        });
+        cx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // A pending card's location opens its file in the diff.
+        let point = vcx.debug_bounds("pending-jump-13").unwrap().center();
+        vcx.simulate_mouse_down(point, MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(point, MouseButton::Left, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let app = app.read(cx);
+            assert_eq!(app.active_item().unwrap().pane, ItemPane::Changes);
+            assert_eq!(app.active_data().unwrap().file_ix, 1, "opens b.rs");
+            assert!(app.focus_handle.is_focused(window));
+        });
+
+        // An outdated draft's path is not in the diff: the jump is a no-op.
+        cx.update(|cx| app.update(cx, |this, cx| this.flip_pane(ItemPane::Conversation, cx)));
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let point = vcx.debug_bounds("pending-jump-14").unwrap().center();
+        vcx.simulate_mouse_down(point, MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(point, MouseButton::Left, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        cx.update(|cx| {
+            let app = app.read(cx);
+            assert_eq!(
+                app.active_item().unwrap().pane,
+                ItemPane::Conversation,
+                "an unresolvable path must not flip panes"
+            );
+        });
     }
 
     #[gpui::test]

@@ -549,7 +549,9 @@ fn metadata_acknowledgement_preserves_painted_cards_followers_and_viewports(
                                     login: "a-very-long-signed-in-reviewer-login".into(),
                                     avatar_url: "https://example.invalid/avatar".into(),
                                 });
-                                app.sessions.entry(0).or_default().comments_expanded = true;
+                                // This is pure diff/conversation geometry: leave
+                                // the pending panel closed so it does not take
+                                // width from the pane under test.
                                 if pending && reply {
                                     app.sessions.entry(0).or_default().state = ReviewSession {
                                         pending: Some(pending_review()),
@@ -788,7 +790,9 @@ fn metadata_acknowledgement_preserves_painted_cards_followers_and_viewports(
 }
 
 #[gpui::test]
-fn pending_tray_acknowledgement_is_a_bounded_single_line_card(cx: &mut gpui::TestAppContext) {
+fn pending_panel_cards_show_full_bodies_and_stay_stable_across_the_acknowledgement(
+    cx: &mut gpui::TestAppContext,
+) {
     for reply in [false, true] {
         let fake = layout_fake();
         if reply {
@@ -830,7 +834,12 @@ fn pending_tray_acknowledgement_is_a_bounded_single_line_card(cx: &mut gpui::Tes
         paint(&mut vcx);
         let before = vcx.debug_bounds("pending-comments").unwrap();
         let card = vcx.debug_bounds("pending-comment-0-post-1").unwrap();
-        assert_eq!(card.size.height, px(32.));
+        // The panel card shows the whole multi-line body — the tray rows used
+        // to clip it to a single line.
+        assert!(
+            card.size.height > px(32.),
+            "a multi-line body must not be clipped to one line"
+        );
         let status = vcx.debug_bounds("pending-status").unwrap();
         assert!(status.size.height <= px(20.), "sync metadata must not wrap");
         vcx.run_until_parked();
