@@ -11134,6 +11134,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn find_popup_next_and_previous_buttons_step_matches(cx: &mut gpui::TestAppContext) {
+        let (window, app) = queue_window(cx, Arc::new(FakePr::default()));
+        cx.update(|cx| cx.bind_keys(search::keybindings()));
+        let diff = diff_core::parse_patch(
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n needle one\n same\n needle two\n",
+        );
+        let mut item = loop_pr_item(Vec::new());
+        item.state = ItemState::Ready(file_mode_data(diff));
+        install_item(&app, item, cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+        vcx.simulate_keystrokes("cmd-f");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_input("needle");
+        vcx.run_until_parked();
+        let current_row = |cx: &App| {
+            let data = app.read(cx).active_data().unwrap();
+            let search = data.search.as_ref().unwrap();
+            let active = theme::search_current_bg(cx);
+            (0..data.rows.len())
+                .flat_map(|row| {
+                    search
+                        .highlights(row, SelSide::Unified, cx)
+                        .into_iter()
+                        .map(move |(_, color)| (row, color))
+                })
+                .find(|(_, color)| *color == active)
+                .unwrap()
+                .0
+        };
+        let first = vcx.update(|_, cx| current_row(cx));
+        assert!(vcx.debug_bounds("previous-search-match").is_some());
+        assert!(vcx.debug_bounds("next-search-match").is_some());
+        click_commenting(&mut vcx, "next-search-match");
+        let second = vcx.update(|_, cx| current_row(cx));
+        assert!(second > first);
+        // The buttons must not steal focus from the query input.
+        vcx.update(|window, cx| {
+            let input = app
+                .read(cx)
+                .active_data()
+                .unwrap()
+                .search
+                .as_ref()
+                .unwrap()
+                .input
+                .clone();
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
+        });
+        click_commenting(&mut vcx, "next-search-match");
+        assert_eq!(
+            vcx.update(|_, cx| current_row(cx)),
+            first,
+            "the last match wraps back to the first"
+        );
+        click_commenting(&mut vcx, "previous-search-match");
+        assert_eq!(vcx.update(|_, cx| current_row(cx)), second);
+        vcx.simulate_keystrokes("escape");
+        assert!(vcx.debug_bounds("diff-search").is_none());
+    }
+
+    #[gpui::test]
     fn whole_diff_search_navigates_scopes_and_restores_original_file(
         cx: &mut gpui::TestAppContext,
     ) {
