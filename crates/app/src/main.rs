@@ -2160,6 +2160,9 @@ pub(crate) struct ReviewApp {
     quick_open_visible: bool,
     /// Fuzzy filter over the active item's file tree (`/` focuses it).
     tree_filter_input: gpui::Entity<InputState>,
+    /// The file tree's comment-badge filters, global and persisted (see
+    /// `tree::CommentCountFilter`).
+    comment_count_filter: tree::CommentCountFilter,
     focus_handle: FocusHandle,
     next_id: u64,
     /// Where the current selection drag started (side locked at mouse-down);
@@ -2319,6 +2322,7 @@ impl ReviewApp {
             open_error: errors.first().cloned().map(SharedString::from),
             quick_open_visible: false,
             tree_filter_input,
+            comment_count_filter: tree::CommentCountFilter::restore(&store),
             focus_handle: cx.focus_handle(),
             next_id: 0,
             drag_anchor: None,
@@ -3533,6 +3537,30 @@ impl ReviewApp {
         if let Some(file_ix) = file_ix {
             self.jump_to_file(file_ix, window, cx);
         }
+    }
+
+    /// The signed-in viewer's GitHub login, the author "mine" filters match
+    /// (drafts are authored "you" and match without it).
+    fn viewer_login(&self) -> Option<&str> {
+        match &self.account {
+            AccountStatus::SignedIn(viewer) => Some(viewer.login.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Adopt new comment-badge filters, persisting them globally so they
+    /// survive restarts.
+    fn set_comment_count_filter(
+        &mut self,
+        filter: tree::CommentCountFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if filter == self.comment_count_filter {
+            return;
+        }
+        self.comment_count_filter = filter;
+        self.comment_count_filter.persist(&self.store);
+        cx.notify();
     }
 
     /// Scrub the diff to the row under a minimap mouse position: invert the
@@ -6672,6 +6700,8 @@ impl ReviewApp {
         let tree_state = self.reconcile_file_tree(cx);
         let entity = cx.entity();
         let filtered = !query.is_empty();
+        let comment_count_filter = self.comment_count_filter;
+        let viewer_login = self.viewer_login().map(str::to_owned);
         let tree_list: gpui::AnyElement = match tree_state {
             Some(state) if state.read(cx).entry(0).is_some() => {
                 gpui::component::tree::tree(&state, move |pos, entry, _, _, cx| {
@@ -6716,6 +6746,8 @@ impl ReviewApp {
                         data,
                         &entity,
                         app.active_item().is_some_and(|item| item.reloading),
+                        comment_count_filter,
+                        viewer_login.as_deref(),
                         cx,
                     )
                 })
@@ -6781,7 +6813,19 @@ impl ReviewApp {
                         div()
                             .debug_selector(|| "file-tree-filter".into())
                             .p_2()
-                            .child(Input::new(&self.tree_filter_input).small())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.tree_filter_input).small()),
+                                    )
+                                    .child(self.render_comment_count_menu(cx)),
+                            )
                             .when(filtered, |area| {
                                 area.child(
                                     div()
@@ -6847,6 +6891,106 @@ impl ReviewApp {
                     }),
                 ),
             )
+    }
+
+    /// The "..." menu beside the tree filter input: the comment badges'
+    /// global filters ("mine", "unresolved"), persisted across restarts.
+    /// Toggling keeps the menu open so both can be set in one visit.
+    ///
+    /// Checkmarks live on the left — the native-menu convention (macOS,
+    /// GitHub) — in a gutter this wide, reserved whether or not the toggle
+    /// is on so the labels and the menu's size never shift.
+    const CHECK_GUTTER: f32 = 14.;
+    fn render_comment_count_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let filter = self.comment_count_filter;
+        let entity = cx.entity();
+        let item = move |selector: &'static str, label: &'static str, active: bool| {
+            let entity = entity.clone();
+            let toggled = tree::CommentCountFilter {
+                mine: if selector == "comment-count-mine" {
+                    !filter.mine
+                } else {
+                    filter.mine
+                },
+                unresolved: if selector == "comment-count-unresolved" {
+                    !filter.unresolved
+                } else {
+                    filter.unresolved
+                },
+            };
+            // Buttons center their own labels; a full-width child overrides
+            // that, so the menu reads as the left-aligned list it is. The
+            // check sits in a reserved leading gutter, so labels stay aligned
+            // and the menu never shifts size when a toggle flips.
+            div().debug_selector(move || selector.into()).child(
+                Button::new(selector)
+                    .ghost()
+                    .small()
+                    // The check mark alone carries the state; a selected-style
+                    // tint on top of it would say the same thing twice.
+                    .accessibility_label(label)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .debug_selector(move || format!("{selector}-label"))
+                            .child(div().w(px(Self::CHECK_GUTTER)).flex_shrink_0().when(
+                                active,
+                                |gutter| {
+                                    gutter
+                                        .child(gpui::component::Icon::new(IconName::Check).xsmall())
+                                },
+                            ))
+                            .child(label),
+                    )
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.set_comment_count_filter(toggled, cx);
+                        });
+                    }),
+            )
+        };
+        gpui::base::Popover::new("comment-count-filter")
+            .trigger_with(move |is_open, _, _| {
+                div()
+                    .debug_selector(|| "comment-count-filter-trigger".into())
+                    .child(
+                        Button::new("comment-count-filter-trigger")
+                            .ghost()
+                            .small()
+                            // Highlighted exactly while the menu is open —
+                            // the same cue the stock trigger builder gives —
+                            // never by the filter state itself: the checks
+                            // inside the menu carry that.
+                            .selected(is_open)
+                            .icon(IconName::Ellipsis)
+                            .tooltip("Filter comment counts"),
+                    )
+                    .into_any_element()
+            })
+            .content(move |_, _, cx| {
+                div()
+                    .debug_selector(|| "comment-count-filter-menu".into())
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .rounded_md()
+                    .shadow_md()
+                    .bg(theme::mantle(cx))
+                    .border_1()
+                    .border_color(theme::surface0(cx))
+                    .child(item("comment-count-mine", "My comments only", filter.mine))
+                    .child(item(
+                        "comment-count-unresolved",
+                        "Unresolved only",
+                        filter.unresolved,
+                    ))
+                    .into_any_element()
+            })
+            .into_any_element()
     }
 
     /// The review queue screen — what a bare launch opens on. Rows are the
@@ -9402,6 +9546,130 @@ mod tests {
             );
             assert!(vcx.debug_bounds("file-comments-1").is_none());
         }
+    }
+
+    #[gpui::test]
+    fn file_tree_comment_count_menu_filters_the_badges(cx: &mut gpui::TestAppContext) {
+        // Alice's thread on a.rs, bob's on b.rs; alice's is resolved.
+        let comments = vec![
+            rc(
+                1,
+                "a.rs",
+                Some("RIGHT"),
+                Some(1),
+                "mine",
+                "alice",
+                "2026-01-01T00:00:00Z",
+                None,
+            ),
+            rc(
+                3,
+                "b.rs",
+                Some("LEFT"),
+                Some(1),
+                "theirs",
+                "bob",
+                "2026-01-02T00:00:00Z",
+                None,
+            ),
+        ];
+        let mut discussion = github::PrDiscussion::from_review_comments(comments.clone());
+        discussion.threads[0].is_resolved = true;
+        let mut item = loop_pr_item(comments);
+        if let ItemState::Ready(data) = &mut item.state {
+            data.comments
+                .as_mut()
+                .unwrap()
+                .thread_roots
+                .insert("1".into(), crate::comments::CommentKey::Inline(1));
+            data.discussion = Some(discussion);
+            data.rebuild_rows_anchored();
+        }
+        let (window, app) = queue_window(cx, Arc::new(FakePr::default()));
+        install_item(&app, item, cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+        vcx.update(|_, cx| {
+            app.update(cx, |this, _| {
+                this.account = AccountStatus::SignedIn(github::Viewer {
+                    login: "alice".into(),
+                    avatar_url: "https://avatars.githubusercontent.com/u/1?s=64".into(),
+                });
+            })
+        });
+        draw_window(&mut vcx);
+        assert!(vcx.debug_bounds("file-comments-0").is_some());
+        assert!(vcx.debug_bounds("file-comments-1").is_some());
+
+        // The "..." menu opens beside the filter input, its items left
+        // aligned: both labels start at the same edge, just inside the
+        // menu's padding plus the button's own padding.
+        click_commenting(&mut vcx, "comment-count-filter-trigger");
+        let menu = vcx.debug_bounds("comment-count-filter-menu").unwrap();
+        let mine_label = vcx.debug_bounds("comment-count-mine-label").unwrap();
+        let unresolved_label = vcx.debug_bounds("comment-count-unresolved-label").unwrap();
+        assert_eq!(mine_label.left(), unresolved_label.left());
+        // The inset is the menu's padding and border plus the button's own
+        // padding; a centered label would sit much further in.
+        assert!(
+            mine_label.left() - menu.left() <= px(14.),
+            "menu items must be left aligned, not centered: menu {:?} label {:?}",
+            menu.left(),
+            mine_label.left()
+        );
+        let closed_menu_width = menu.size.width;
+        // "My comments only": alice keeps her a.rs badge, bob's drops.
+        click_commenting(&mut vcx, "comment-count-mine");
+        draw_window(&mut vcx);
+        let menu = vcx.debug_bounds("comment-count-filter-menu").unwrap();
+        // The gutter is reserved: showing the check changes neither the
+        // labels' start nor the menu's size.
+        assert_eq!(
+            vcx.debug_bounds("comment-count-mine-label").unwrap().left(),
+            mine_label.left()
+        );
+        assert_eq!(menu.size.width, closed_menu_width);
+        vcx.update(|_, cx| {
+            assert_eq!(
+                app.read(cx).comment_count_filter,
+                tree::CommentCountFilter {
+                    mine: true,
+                    ..Default::default()
+                }
+            )
+        });
+        assert!(vcx.debug_bounds("file-comments-0").is_some());
+        assert!(vcx.debug_bounds("file-comments-1").is_none());
+        // The menu stays open: "unresolved" also drops alice's resolved thread.
+        click_commenting(&mut vcx, "comment-count-unresolved");
+        draw_window(&mut vcx);
+        vcx.update(|_, cx| {
+            assert_eq!(
+                app.read(cx).comment_count_filter,
+                tree::CommentCountFilter {
+                    mine: true,
+                    unresolved: true,
+                    ..Default::default()
+                }
+            )
+        });
+        assert!(vcx.debug_bounds("file-comments-0").is_none());
+        assert!(vcx.debug_bounds("file-comments-1").is_none());
+        // Toggling both off restores the unfiltered counts.
+        click_commenting(&mut vcx, "comment-count-mine");
+        click_commenting(&mut vcx, "comment-count-unresolved");
+        draw_window(&mut vcx);
+        vcx.update(|_, cx| {
+            assert_eq!(
+                app.read(cx).comment_count_filter,
+                tree::CommentCountFilter::default()
+            );
+            assert_eq!(
+                app.read(cx).store.setting("file_tree_comment_counts"),
+                Some(serde_json::json!({ "mine": false, "unresolved": false }))
+            );
+        });
+        assert!(vcx.debug_bounds("file-comments-0").is_some());
+        assert!(vcx.debug_bounds("file-comments-1").is_some());
     }
 
     #[gpui::test]
