@@ -265,7 +265,7 @@ impl Matches {
 
 pub(crate) struct Search {
     pub(crate) prior: ReviewPosition,
-    input: Entity<InputState>,
+    pub(crate) input: Entity<InputState>,
     query: String,
     scope: SearchScope,
     origin: usize,
@@ -466,9 +466,7 @@ impl ReviewApp {
         search.dirty = true;
         data.reindex_search();
         self.reveal_search_match(window, cx);
-        if let Some(search) = self.active_data().and_then(|d| d.search.as_ref()) {
-            search.input.update(cx, |input, cx| input.focus(window, cx));
-        }
+        self.focus_search_input(window, cx);
     }
 
     pub(crate) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -479,6 +477,17 @@ impl ReviewApp {
         window.focus(&self.focus_handle, cx);
         cx.notify();
         true
+    }
+
+    fn focus_search_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self
+            .active_data()
+            .and_then(|data| data.search.as_ref())
+            .map(|search| search.input.clone())
+        else {
+            return;
+        };
+        input.update(cx, |input, cx| input.focus(window, cx));
     }
 
     pub(crate) fn step_search(
@@ -623,6 +632,30 @@ impl ReviewApp {
                             .text_size(px(11.))
                             .text_color(theme::subtext(cx))
                             .child(count),
+                    )
+                    .child(
+                        Button::new("previous-search-match")
+                            .debug_selector(|| "previous-search-match".into())
+                            .ghost()
+                            .small()
+                            .icon(gpui_kit_assets::IconName::ChevronUp)
+                            .tooltip("Previous match (shift-enter)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.step_search(-1, window, cx);
+                                this.focus_search_input(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("next-search-match")
+                            .debug_selector(|| "next-search-match".into())
+                            .ghost()
+                            .small()
+                            .icon(gpui_kit_assets::IconName::ChevronDown)
+                            .tooltip("Next match (enter)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.step_search(1, window, cx);
+                                this.focus_search_input(window, cx);
+                            })),
                     )
                     .child(
                         Button::new("close-diff-search")
