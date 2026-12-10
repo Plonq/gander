@@ -3472,6 +3472,20 @@ impl ReviewApp {
             .collect();
         let view = data.tree_view.as_mut()?;
         view.reconcile(&data.tree, &paths, &data.collapsed, &query, cx);
+        // One selection state: while unfiltered, the tree always selects the
+        // file the diff is showing, wherever navigation came from. While
+        // filtering, the highlight leads until Enter or Esc commits it.
+        if query.is_empty() {
+            let selected = paths.get(data.file_ix).map(|path| tree::file_id(path));
+            view.state.update(cx, |state, cx| {
+                let target = selected.as_ref().and_then(|id| state.index_of(id));
+                // A current file under a collapsed directory selects nothing;
+                // never expand ancestors on its behalf.
+                if state.selected_index() != target {
+                    state.set_selected_index(target, cx);
+                }
+            });
+        }
         if data.tree_last_file != Some(data.file_ix) {
             data.tree_last_file = Some(data.file_ix);
             // While filtering, scrolling follows the highlight, not the diff.
@@ -6697,7 +6711,6 @@ impl ReviewApp {
                     render_tree_row(
                         row,
                         pos,
-                        file == Some(data.file_ix),
                         composing,
                         data,
                         &entity,
@@ -8332,7 +8345,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn stock_tree_preserves_selection_without_rebuilding_for_badges_or_opening_collapsed_paths(
+    fn stock_tree_selects_the_diffs_file_across_rebuilds_and_collapses(
         cx: &mut gpui::TestAppContext,
     ) {
         let (window, app) = queue_window(cx, Arc::new(FakePr::default()));
@@ -8370,6 +8383,15 @@ mod tests {
                 state.set_selected_index(state.index_of(&tree::file_id("src/b.rs")), cx);
             })
         });
+        // One selection state: while unfiltered, the tree selects the file the
+        // diff is showing, never a row that was clicked or set directly.
+        draw(&mut vcx);
+        cx.update(|cx| {
+            assert_eq!(
+                state.read(cx).selected_item().unwrap().id,
+                tree::file_id("src/a.rs")
+            )
+        });
         vcx.update(|window, cx| {
             app.update(cx, |app, cx| {
                 app.tree_filter_input
@@ -8403,6 +8425,27 @@ mod tests {
                 tree::file_id("src/b.rs")
             )
         });
+        // Navigating the diff without touching the tree moves the selection.
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.active_data_mut().unwrap().file_ix = 1;
+                cx.notify();
+            })
+        });
+        draw(&mut vcx);
+        cx.update(|cx| {
+            assert_eq!(
+                state.read(cx).selected_item().unwrap().id,
+                tree::file_id("src/a.rs")
+            )
+        });
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.active_data_mut().unwrap().file_ix = 0;
+                cx.notify();
+            })
+        });
+        draw(&mut vcx);
         let directory = vcx.debug_bounds("tree-row-0").unwrap().center();
         vcx.update(|window, cx| {
             assert!(
@@ -8431,10 +8474,9 @@ mod tests {
                 .read(cx)
                 .index_of(&tree::file_id("src/b.rs"))
                 .is_none());
-            assert_eq!(
-                state.read(cx).selected_item().unwrap().id.as_ref(),
-                "directory:src"
-            );
+            // The current file is hidden by the collapse, so nothing is
+            // selected; ancestors are never expanded on its behalf.
+            assert!(state.read(cx).selected_item().is_none());
         });
         cx.update(|cx| {
             app.update(cx, |app, cx| {
@@ -8448,12 +8490,7 @@ mod tests {
                 .read(cx)
                 .index_of(&tree::file_id("src/a.rs"))
                 .is_none());
-            assert!(state
-                .read(cx)
-                .selected_item()
-                .unwrap()
-                .id
-                .starts_with("directory:"));
+            assert!(state.read(cx).selected_item().is_none());
         });
         vcx.update(|window, cx| {
             assert!(
