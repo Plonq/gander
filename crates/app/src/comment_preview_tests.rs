@@ -71,8 +71,8 @@ fn comment_previews_render_without_posting_and_preserve_the_editor(cx: &mut gpui
         click_preview_control(&mut vcx, "comment-preview");
         let preview = vcx.debug_bounds("comment-preview-body").unwrap();
         assert!(
-            preview.size.height <= px(240.),
-            "long previews must stay bounded"
+            preview.size.height > px(240.),
+            "long previews expand to fit their content instead of scrolling"
         );
         assert!(vcx.debug_bounds("composer-preview-1-text").is_some());
         assert!(vcx.debug_bounds("comment-editor-field").is_none());
@@ -117,7 +117,7 @@ fn comment_previews_render_without_posting_and_preserve_the_editor(cx: &mut gpui
 }
 
 #[gpui::test]
-fn preview_scrolling_does_not_scroll_the_diff_even_at_preview_boundaries(
+fn expanded_previews_scroll_the_diff_like_saved_comments(
     cx: &mut gpui::TestAppContext,
 ) {
     for mode in [ViewMode::Unified, ViewMode::Split] {
@@ -148,36 +148,29 @@ fn preview_scrolling_does_not_scroll_the_diff_even_at_preview_boundaries(
                     cx,
                 );
                 app.composer().unwrap().input.update(cx, |input, cx| {
-                    input.set_value("Preview paragraph.\n\n".repeat(80), window, cx);
+                    input.set_value("Preview paragraph.\n\n".repeat(20), window, cx);
                 });
             })
         });
         click_preview_control(&mut vcx, "comment-preview");
-        let before_diff = vcx.update(|_, cx| {
-            app.read(cx)
-                .active_data()
-                .unwrap()
-                .scroll
-                .0
-                .borrow()
-                .base_handle
-                .offset()
-        });
-        let before_content = vcx.debug_bounds("composer-preview-1-text").unwrap();
+        // The preview grows to show the whole draft: no scrollbar of its own,
+        // the card reserves as many diff rows as it needs.
         let preview = vcx.debug_bounds("comment-preview-body").unwrap();
-        vcx.simulate_event(gpui::ScrollEvent {
-            position: preview.center(),
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-60.))),
-            ..Default::default()
-        });
-        draw_settled(&mut vcx);
-        let after_content = vcx.debug_bounds("composer-preview-1-text").unwrap();
         assert!(
-            after_content.top() < before_content.top(),
-            "the preview itself must scroll"
+            preview.size.height > px(240.),
+            "the preview expands past the old scroll bound"
         );
-        vcx.update(|_, cx| {
-            assert_eq!(
+        // A saved comment is just rows in the diff; the wheel over it scrolls
+        // the diff. The expanded preview behaves the same — including when the
+        // gesture lands on the empty-preview placeholder.
+        for text in ["Preview paragraph.\n\n", ""] {
+            vcx.update(|window, cx| {
+                let input = app.read(cx).composer().unwrap().input.clone();
+                input.update(cx, |input, cx| input.set_value(text, window, cx));
+            });
+            draw_settled(&mut vcx);
+            let preview = vcx.debug_bounds("comment-preview-body").unwrap();
+            let before = vcx.update(|_, cx| {
                 app.read(cx)
                     .active_data()
                     .unwrap()
@@ -185,21 +178,17 @@ fn preview_scrolling_does_not_scroll_the_diff_even_at_preview_boundaries(
                     .0
                     .borrow()
                     .base_handle
-                    .offset(),
-                before_diff,
-                "scrolling inside the preview must not also scroll the diff",
-            )
-        });
-        // Repeated gestures at the top and bottom must not chain to the diff.
-        for delta in [-100_000., -60., 100_000., 60.] {
+                    .offset()
+            });
+            let before_content = vcx.debug_bounds("composer-preview-1-text");
             vcx.simulate_event(gpui::ScrollEvent {
-                position: preview.center(),
-                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(delta))),
+                position: point(preview.center().x, preview.top() + px(30.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-60.))),
                 ..Default::default()
             });
             draw_settled(&mut vcx);
             vcx.update(|_, cx| {
-                assert_eq!(
+                assert!(
                     app.read(cx)
                         .active_data()
                         .unwrap()
@@ -207,37 +196,22 @@ fn preview_scrolling_does_not_scroll_the_diff_even_at_preview_boundaries(
                         .0
                         .borrow()
                         .base_handle
-                        .offset(),
-                    before_diff,
+                        .offset()
+                        .y
+                        < before.y,
+                    "wheel gestures over the preview scroll the diff underneath",
                 )
             });
+            // The preview never scrolls inside itself: its content moves with
+            // the card as the diff scrolls beneath it.
+            if let Some(before_content) = before_content {
+                let after_content = vcx.debug_bounds("composer-preview-1-text").unwrap();
+                assert!(
+                    after_content.top() < before_content.top(),
+                    "the preview moves with the diff instead of scrolling inside"
+                );
+            }
         }
-        // Empty previews should contain wheel gestures too.
-        vcx.update(|window, cx| {
-            let input = app.read(cx).composer().unwrap().input.clone();
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-        });
-        draw_settled(&mut vcx);
-        let preview = vcx.debug_bounds("comment-preview-body").unwrap();
-        vcx.simulate_event(gpui::ScrollEvent {
-            position: preview.center(),
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-60.))),
-            ..Default::default()
-        });
-        draw_settled(&mut vcx);
-        vcx.update(|_, cx| {
-            assert_eq!(
-                app.read(cx)
-                    .active_data()
-                    .unwrap()
-                    .scroll
-                    .0
-                    .borrow()
-                    .base_handle
-                    .offset(),
-                before_diff,
-            )
-        });
     }
 }
 
