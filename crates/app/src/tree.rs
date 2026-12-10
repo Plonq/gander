@@ -196,6 +196,9 @@ pub(crate) struct FileTree {
     pub state: gpui::Entity<TreeState>,
     paths: Vec<String>,
     query: String,
+    /// The filter highlight's stable identity, kept across item rebuilds.
+    /// While unfiltered, selection is the diff's current file (synced by
+    /// `reconcile_file_tree` on every paint).
     selection: Option<SharedString>,
     _subscription: gpui::Subscription,
 }
@@ -271,15 +274,18 @@ impl FileTree {
         let items = kit_items(entries, paths, collapsed, query);
         self.state.update(cx, |state, cx| {
             state.set_items(items, cx);
-            // Filtering starts on the first visible file, not the highest fuzzy
-            // score. This is the stock tree highlight, separate from the diff.
+            // Filtering starts on the first visible file, not the highest
+            // fuzzy score; refining the query keeps the same file. While
+            // unfiltered, the app's sync with the diff owns the selection.
             let ix = if reset_highlight {
                 (0..)
                     .map_while(|ix| state.entry(ix).map(|entry| (ix, entry)))
                     .find(|(_, entry)| entry.item().id.starts_with("file:"))
                     .map(|(ix, _)| ix)
-            } else {
+            } else if !query.is_empty() {
                 self.selection.as_ref().and_then(|id| state.index_of(id))
+            } else {
+                None
             };
             // Do not use set_selected_item/reveal_item: they expand ancestors.
             state.set_selected_index(ix, cx);
@@ -372,12 +378,11 @@ fn file_thread_count(data: &ItemData, file_ix: usize) -> usize {
         .count()
 }
 
-/// Kit paints mouse selection; `current` is a separate narrow viewport marker.
+/// Kit paints the single selection state: always the file the diff shows.
 /// Kit toggles directories; leaf clicks open the file in the diff.
 pub(crate) fn render_tree_row(
     row: TreeListRow,
     pos: usize,
-    current: bool,
     composing: bool,
     data: &ItemData,
     entity: &gpui::Entity<ReviewApp>,
@@ -477,15 +482,7 @@ pub(crate) fn render_tree_row(
         .gap_1()
         // Leave room for the stock tree's overlay scrollbar, even on hover.
         .pr_5()
-        .cursor_pointer()
-        .child(
-            div()
-                .w(px(3.))
-                .h(px(14.))
-                .flex_shrink_0()
-                .when(current, |marker| marker.bg(theme::blue(cx)))
-                .debug_selector(move || format!("current-file-{pos}")),
-        );
+        .cursor_pointer();
     let content = {
         let entry = &data.tree[row.entry_ix];
         let indent = px(8. + entry.depth as f32 * 12.);
