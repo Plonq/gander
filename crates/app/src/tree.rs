@@ -15,6 +15,39 @@ use gpui_kit_assets::IconName;
 
 gpui::actions!(file_filter, [HighlightNextFile, HighlightPreviousFile]);
 
+/// Which threads the file tree's comment badges count.
+///
+/// Global preferences, persisted in the settings store so they survive
+/// restarts; both are independent toggles, and the defaults count everything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct CommentCountFilter {
+    /// Count only threads the viewer commented in.
+    pub(crate) mine: bool,
+    /// Count only unresolved threads.
+    pub(crate) unresolved: bool,
+}
+
+/// The settings key for the file tree's comment-count filters.
+const COMMENT_COUNTS_SETTING: &str = "file_tree_comment_counts";
+
+impl CommentCountFilter {
+    /// The saved filters, or the defaults when nothing usable was stored.
+    pub(crate) fn restore(store: &crate::local_store::LocalStore) -> Self {
+        store
+            .setting(COMMENT_COUNTS_SETTING)
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default()
+    }
+
+    /// Save the filters globally: one reviewer's badge choices, every PR.
+    pub(crate) fn persist(self, store: &crate::local_store::LocalStore) {
+        if let Ok(value) = serde_json::to_value(self) {
+            store.set_setting(COMMENT_COUNTS_SETTING, value);
+        }
+    }
+}
+
 pub(crate) fn keybindings() -> [KeyBinding; 2] {
     [
         KeyBinding::new("down", HighlightNextFile, Some("FileFilter > Input")),
@@ -327,8 +360,15 @@ impl FileTree {
 }
 
 /// Count visible threads, excluding replies regardless of disclosure state.
-/// Hidden and unrenderable threads contribute none.
-fn file_thread_count(data: &ItemData, file_ix: usize) -> usize {
+/// Hidden and unrenderable threads contribute none. `filter` narrows the
+/// badges to the reviewer's chosen threads (see `CommentCountFilter`);
+/// `viewer` is the signed-in login, if any.
+fn file_thread_count(
+    data: &ItemData,
+    file_ix: usize,
+    filter: CommentCountFilter,
+    viewer: Option<&str>,
+) -> usize {
     if !data.comments_visible {
         return 0;
     }
@@ -375,7 +415,43 @@ fn file_thread_count(data: &ItemData, file_ix: usize) -> usize {
             })
         })
         .flat_map(|(_, threads)| threads)
+        .filter(|thread| {
+            (!filter.mine || thread_involves_viewer(thread, viewer))
+                && (!filter.unresolved || !thread_is_resolved(data, thread))
+        })
         .count()
+}
+
+/// Drafts and pending comments are authored "you"; posted comments carry
+/// the GitHub login. Either spelling marks the thread as the viewer's.
+fn thread_involves_viewer(thread: &crate::threads::CommentThread, viewer: Option<&str>) -> bool {
+    std::iter::once(&thread.root)
+        .chain(&thread.replies)
+        .any(|comment| comment.author == "you" || viewer == Some(comment.author.as_str()))
+}
+
+/// Whether a projected thread belongs to a resolved discussion thread —
+/// the same identity the row collapser resolves (the projection's
+/// `thread_roots`, with the visible root as the plain-index fallback).
+fn thread_is_resolved(data: &ItemData, thread: &crate::threads::CommentThread) -> bool {
+    let (Some(discussion), Some(index)) = (&data.discussion, &data.comments) else {
+        return false;
+    };
+    discussion
+        .threads
+        .iter()
+        .filter(|resolved| resolved.is_resolved)
+        .any(|resolved| {
+            index
+                .thread_roots
+                .get(&resolved.id)
+                .is_some_and(|root| *root == thread.root.id)
+                || resolved.comments.first().is_some_and(|comment| {
+                    data.posts
+                        .alias(crate::comments::CommentKey::Inline(comment.id))
+                        == thread.root.id
+                })
+        })
 }
 
 /// Kit paints the single selection state: always the file the diff shows.
@@ -387,10 +463,12 @@ pub(crate) fn render_tree_row(
     data: &ItemData,
     entity: &gpui::Entity<ReviewApp>,
     reloading: bool,
+    filter: CommentCountFilter,
+    viewer: Option<&str>,
     cx: &gpui::App,
 ) -> ListItem {
     let comments = |file_ix: usize| {
-        let count = file_thread_count(data, file_ix);
+        let count = file_thread_count(data, file_ix, filter, viewer);
         (count > 0).then(|| {
             div()
                 .debug_selector(move || format!("file-comments-{file_ix}"))
@@ -576,14 +654,24 @@ mod tests {
         ItemData::new(None, diff, ViewMode::Unified, 0, built, comments, None)
     }
 
+    /// The badge with the default (count-everything) filters.
+    fn count(data: &ItemData) -> usize {
+        file_thread_count(data, 0, CommentCountFilter::default(), None)
+    }
+
+    /// The badge with explicit filters and viewer.
+    fn filtered_count(data: &ItemData, filter: CommentCountFilter, viewer: Option<&str>) -> usize {
+        file_thread_count(data, 0, filter, viewer)
+    }
+
     fn assert_visible_count(data: &mut ItemData, expected: usize) {
         // Check the badge even while a different file is open.
         data.file_ix = 1;
         data.set_rows(data.row_build());
-        assert_eq!(file_thread_count(data, 0), expected);
+        assert_eq!(count(data), expected);
         data.file_ix = 0;
         data.set_rows(data.row_build());
-        assert_eq!(file_thread_count(data, 0), expected);
+        assert_eq!(count(data), expected);
         assert_eq!(
             data.rows
                 .iter()
@@ -731,14 +819,157 @@ mod tests {
         let mut data = comment_data(Some(index));
         data.diff.files[0].old_path = Some("a.svg".into());
         data.diff.files[0].new_path = Some("a.svg".into());
-        assert_eq!(file_thread_count(&data, 0), 0);
+        assert_eq!(count(&data), 0);
         data.svg_code.insert("a.svg".into());
         assert_visible_count(&mut data, 2);
         data.svg_code.clear();
-        assert_eq!(file_thread_count(&data, 0), 0);
+        assert_eq!(count(&data), 0);
         data.svg_code.insert("a.svg".into());
         data.diff.files[0].status = FileStatus::Binary;
         assert_visible_count(&mut data, 0);
+    }
+
+    #[test]
+    fn comment_counts_filter_to_mine_and_unresolved_threads() {
+        let comment = |id: u64, line, author: &str, parent: Option<u64>| ReviewComment {
+            id: id.into(),
+            path: "a.rs".into(),
+            line,
+            side: CommentSide::Right,
+            start_line: None,
+            body: "comment".into(),
+            author: author.into(),
+            time: CommentTime::Posted("2026-01-01T00:00:00Z".into()),
+            in_reply_to_id: parent.map(Into::into),
+        };
+        // Thread 1: alice's, replied to by bob, later resolved. Thread 3:
+        // bob's own. Thread 4: the viewer's pending draft.
+        let remote = vec![
+            crate::test_util::rc(
+                1,
+                "a.rs",
+                Some("RIGHT"),
+                Some(2),
+                "root",
+                "alice",
+                "2026-01-01T00:00:00Z",
+                None,
+            ),
+            crate::test_util::rc(
+                2,
+                "a.rs",
+                Some("RIGHT"),
+                Some(2),
+                "reply",
+                "bob",
+                "2026-01-02T00:00:00Z",
+                Some(1),
+            ),
+            crate::test_util::rc(
+                3,
+                "a.rs",
+                Some("RIGHT"),
+                Some(3),
+                "other",
+                "bob",
+                "2026-01-03T00:00:00Z",
+                None,
+            ),
+        ];
+        let draft = ReviewComment {
+            time: CommentTime::Pending,
+            ..comment(4, Some(3), "you", None)
+        };
+        let mut index = group_comments(
+            remote
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .chain(std::iter::once(draft))
+                .collect(),
+        );
+        // Resolve thread 1, as the projection would record it. Thread 3 is
+        // matched through the plain-index fallback: its visible root's id.
+        let mut discussion = github::PrDiscussion::from_review_comments(remote);
+        discussion.threads[0].is_resolved = true;
+        discussion.threads[1].is_resolved = true;
+        index
+            .thread_roots
+            .insert(discussion.threads[0].id.clone(), 1.into());
+        let mut data = comment_data(Some(index));
+        data.discussion = Some(discussion);
+
+        let mine = CommentCountFilter {
+            mine: true,
+            ..Default::default()
+        };
+        let unresolved = CommentCountFilter {
+            unresolved: true,
+            ..Default::default()
+        };
+        // Unfiltered: every anchored thread.
+        assert_eq!(
+            filtered_count(&data, CommentCountFilter::default(), None),
+            3
+        );
+        // "Mine" follows either spelling of the viewer's authorship:
+        // alice owns thread 1; bob's reply claims thread 1 as well; the
+        // draft is "you", the app user's own pending comment, so it is
+        // "mine" under every viewer.
+        assert_eq!(filtered_count(&data, mine, Some("alice")), 2);
+        assert_eq!(filtered_count(&data, mine, Some("bob")), 3);
+        assert_eq!(filtered_count(&data, mine, None), 1);
+        // "Unresolved" drops the two resolved threads by identity.
+        assert_eq!(filtered_count(&data, unresolved, None), 1);
+        // Both: alice's unresolved threads — only the draft survives.
+        assert_eq!(
+            filtered_count(
+                &data,
+                CommentCountFilter {
+                    mine: true,
+                    unresolved: true,
+                },
+                Some("alice")
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn comment_count_filters_persist_globally_and_default_to_counting_everything() {
+        let store = crate::local_store::LocalStore::in_memory();
+        assert_eq!(
+            CommentCountFilter::restore(&store),
+            CommentCountFilter::default()
+        );
+        let filter = CommentCountFilter {
+            mine: true,
+            unresolved: true,
+        };
+        filter.persist(&store);
+        assert_eq!(CommentCountFilter::restore(&store), filter);
+        // Corrupt or partial values degrade to the defaults, never crash.
+        store.set_setting(
+            "file_tree_comment_counts",
+            serde_json::json!({ "mine": true }),
+        );
+        assert_eq!(
+            CommentCountFilter::restore(&store),
+            CommentCountFilter {
+                mine: true,
+                ..Default::default()
+            }
+        );
+        store.set_setting("file_tree_comment_counts", serde_json::json!(null));
+        assert_eq!(
+            CommentCountFilter::restore(&store),
+            CommentCountFilter::default()
+        );
+        store.set_setting("file_tree_comment_counts", serde_json::json!("nope"));
+        assert_eq!(
+            CommentCountFilter::restore(&store),
+            CommentCountFilter::default()
+        );
     }
 
     /// (depth, display name, Some(file_ix) for files / None for dirs).
