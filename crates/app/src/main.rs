@@ -6589,8 +6589,9 @@ impl ReviewApp {
                 })
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
                 // Middle click closes the tab, browser-style, without
-                // activating it.
-                .on_mouse_down(
+                // activating it. It closes on button up, so a middle click
+                // that starts on a tab and drags away doesn't close it.
+                .on_mouse_up(
                     MouseButton::Middle,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -12298,9 +12299,14 @@ mod tests {
         let first = vcx.debug_bounds("sidebar-item-0").unwrap().center();
         let second = vcx.debug_bounds("sidebar-item-1").unwrap().center();
 
-        // Middle click on the background tab closes it and keeps the
-        // active tab active.
+        // Middle click on the background tab closes it on button up and
+        // keeps the active tab active. The press alone doesn't close it.
         vcx.simulate_mouse_down(second, MouseButton::Middle, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let app = app.read(cx);
+            assert_eq!(app.items.len(), 2);
+        });
         vcx.simulate_mouse_up(second, MouseButton::Middle, gpui::Modifiers::default());
         vcx.run_until_parked();
         vcx.update(|_, cx| {
@@ -12312,6 +12318,10 @@ mod tests {
         // Middle click on the active tab closes it too, and the last tab's
         // close comes home to the queue.
         vcx.simulate_mouse_down(first, MouseButton::Middle, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(app.read(cx).items.len(), 1);
+        });
         vcx.simulate_mouse_up(first, MouseButton::Middle, gpui::Modifiers::default());
         vcx.run_until_parked();
         vcx.update(|_, cx| {
