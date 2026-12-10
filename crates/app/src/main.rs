@@ -6059,9 +6059,11 @@ impl ReviewApp {
                             )
                             .child(
                                 Button::new(SharedString::from(format!("pending-edit-{key}")))
-                                    .label("Edit")
+                                    .icon(gpui_kit_assets::IconName::Pencil)
+                                    .accessibility_label("Edit comment")
+                                    .tooltip("Edit comment")
                                     .ghost()
-                                    .small()
+                                    .xsmall()
                                     .disabled(
                                         comment_id.is_none()
                                             || ui.busy
@@ -6076,9 +6078,11 @@ impl ReviewApp {
                             )
                             .child(
                                 Button::new(SharedString::from(format!("pending-delete-{key}")))
-                                    .label("Delete")
+                                    .icon(gpui_kit_assets::IconName::Trash)
+                                    .accessibility_label("Delete comment")
+                                    .tooltip("Delete comment")
                                     .ghost()
-                                    .small()
+                                    .xsmall()
                                     .disabled(
                                         comment_id.is_none()
                                             || ui.busy
