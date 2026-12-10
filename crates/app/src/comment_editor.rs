@@ -376,12 +376,11 @@ pub(crate) fn preview(
                 .debug_selector(|| "comment-preview-body".into())
                 .w_full()
                 .min_w_0()
-                .min_h(px(80.))
-                .max_h(px(240.))
-                .overflow_y_scroll()
-                // Contain wheel gestures here, including at either end of the
-                // preview, rather than also scrolling the diff underneath.
-                .on_scroll(|_, _, cx| cx.stop_propagation())
+                // Mirror the editor's three-row minimum so an empty preview
+                // keeps the same footprint, then grow with the content: the
+                // preview renders exactly like the saved comment would, so
+                // it never needs a scrollbar of its own.
+                .min_h(minimum_height(cx))
                 .border_1()
                 .border_color(crate::theme::surface0(cx))
                 .rounded_md()
